@@ -1,0 +1,46 @@
+%chk=test.chk
+%mem=8GB
+%nprocshared=4
+
+#p opt freq b3lyp/6-31g(d) scrf=(smd,solvent=water) empiricaldispersion=gd3
+
+Test molecule - Section 1
+
+0 1
+C 0.0 0.0 0.0
+H 1.09 0.0 0.0
+H -0.36 1.02 0.0
+H -0.36 -0.51 0.88
+H -0.36 -0.51 -0.88
+
+--Link1--
+%chk=test.chk
+%mem=8GB
+%nprocshared=4
+
+#p td=(nstates=50,root=1) b3lyp/6-31g(d) scrf=(smd,solvent=water)
+
+Test molecule - Section 2
+
+0 1
+C 0.0 0.0 0.0
+H 1.09 0.0 0.0
+H -0.36 1.02 0.0
+H -0.36 -0.51 0.88
+H -0.36 -0.51 -0.88
+
+--Link2--
+%chk=test.chk
+%mem=8GB
+%nprocshared=4
+
+#p opt td=(nstates=20) b3lyp/6-31g(d)
+
+Test molecule - Section 3
+
+0 1
+C 0.0 0.0 0.0
+H 1.09 0.0 0.0
+H -0.36 1.02 0.0
+H -0.36 -0.51 0.88
+H -0.36 -0.51 -0.88

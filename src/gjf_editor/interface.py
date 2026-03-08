@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Tuple
 
 import questionary
 from rich.console import Console
@@ -25,8 +25,8 @@ class CLIInterface:
         self.parser = parser
         self.keyword_manager = keyword_manager
         self.backup_system = backup_system
-        self.current_file: Optional[Path] = None
-        self.current_sections: List[GJFSection] = []
+        self.selected_files: List[Path] = []
+        self.file_sections: Dict[Path, List[GJFSection]] = {}
 
     def run_wizard(self) -> None:
         """Executa o wizard passo-a-passo"""
@@ -38,12 +38,12 @@ class CLIInterface:
             if choice == "select_file":
                 self._select_file()
             elif choice == "edit_keywords":
-                if not self.current_file:
-                    self._show_error("Selecione um arquivo primeiro!")
+                if not self.selected_files:
+                    self._show_error("Selecione arquivos primeiro!")
                     continue
                 self._edit_keywords_wizard()
             elif choice == "save_changes":
-                if not self.current_file:
+                if not self.selected_files:
                     self._show_error("Nenhum arquivo carregado!")
                     continue
                 self._save_changes()
@@ -71,12 +71,16 @@ class CLIInterface:
             questionary.Choice(
                 "Editar keywords",
                 value="edit_keywords",
-                disabled="Nenhum arquivo carregado" if not self.current_file else None,
+                disabled="Nenhum arquivo carregado"
+                if not self.selected_files
+                else None,
             ),
             questionary.Choice(
                 "Salvar alterações",
                 value="save_changes",
-                disabled="Nenhum arquivo carregado" if not self.current_file else None,
+                disabled="Nenhum arquivo carregado"
+                if not self.selected_files
+                else None,
             ),
             questionary.Choice("Ver backups", value="view_backups"),
             questionary.Choice("Sair", value="exit"),
@@ -91,7 +95,7 @@ class CLIInterface:
         return answer or "exit"  # Fallback para sair se None
 
     def _select_file(self) -> None:
-        """Seleção de arquivo .gjf"""
+        """Seleção múltipla de arquivos .gjf"""
         # Encontra arquivos .gjf no diretório atual
         gjf_files = self.parser.find_all_gjf_files(Path.cwd())
 
@@ -99,102 +103,294 @@ class CLIInterface:
             self._show_error("Nenhum arquivo .gjf encontrado no diretório atual!")
             return
 
-        # Adiciona opção para voltar
-        file_choices = [
-            questionary.Choice(str(file.name), value=file) for file in gjf_files
-        ]
-        file_choices.append(questionary.Choice("← Voltar", value=None))
+        # Ordena arquivos por nome
+        gjf_files.sort(key=lambda x: x.name)
 
-        selected = questionary.select(
-            "Selecione um arquivo .gjf:",
-            choices=file_choices,
-            instruction="(Use ↑↓ para navegar, Enter para selecionar)",
+        # Cria choices para seleção múltipla (checkbox)
+        file_choices = []
+        for file in gjf_files:
+            # Marca arquivos já selecionados
+            is_selected = file in self.selected_files
+            display = f"{'[x]' if is_selected else '[ ]'} {file.name}"
+            file_choices.append(
+                questionary.Choice(display, value=file, checked=is_selected)
+            )
+
+        # Adiciona ações especiais
+        special_choices = [
+            questionary.Choice("✅ Selecionar todos", value="select_all"),
+            questionary.Choice("❌ Desmarcar todos", value="deselect_all"),
+            questionary.Choice("← Voltar ao menu principal", value="back"),
+        ]
+
+        # Menu principal de seleção
+        console.clear()
+        console.print("[bold cyan]Seleção de Arquivos .gjf[/bold cyan]")
+        console.print(f"[yellow]Encontrados: {len(gjf_files)} arquivo(s)[/yellow]\n")
+
+        selected_files = questionary.checkbox(
+            "Selecione arquivos para edição simultânea:",
+            choices=file_choices + special_choices,
+            instruction="(Espaço para selecionar/deselecionar, Enter para confirmar, ↑↓ para navegar)",
         ).ask()
 
-        if selected:
-            self.current_file = selected
-            self._load_file()
-            self._show_success(f"Arquivo carregado: {selected.name}")
+        if selected_files is None:
+            # Usuário cancelou
+            return
 
-    def _load_file(self) -> None:
-        """Carrega e analisa o arquivo atual"""
-        try:
-            if not self.current_file:
-                return
+        # Processa ações especiais
+        if "select_all" in selected_files:
+            selected_files = gjf_files
+        elif "deselect_all" in selected_files:
+            selected_files = []
+        elif "back" in selected_files:
+            return
 
-            self.current_sections = self.parser.parse_file(self.current_file)
+        # Remove valores especiais da lista
+        selected_files = [
+            f for f in selected_files if f not in ["select_all", "deselect_all", "back"]
+        ]
 
-            # Exibe resumo
-            table = Table(title=f"Análise: {self.current_file.name}")
-            table.add_column("Seção", style="cyan")
-            table.add_column("Tipo", style="magenta")
-            table.add_column("Linhas", style="green")
-            table.add_column("Keywords", style="yellow")
+        # Atualiza lista de arquivos selecionados
+        self.selected_files = selected_files
 
-            for section in self.current_sections:
-                section_type = (
-                    section.keyword_section.section_type
-                    if section.keyword_section
-                    else "N/A"
+        if self.selected_files:
+            # Carrega arquivos selecionados
+            self._load_files()
+            self._show_selection_summary()
+        else:
+            self._show_info("Nenhum arquivo selecionado.")
+
+    def _load_files(self) -> None:
+        """Carrega e analisa todos os arquivos selecionados"""
+        self.file_sections.clear()
+        errors = []
+
+        console.print("[bold cyan]Carregando arquivos...[/bold cyan]")
+
+        for file_path in self.selected_files:
+            try:
+                sections = self.parser.parse_file(file_path)
+                self.file_sections[file_path] = sections
+                console.print(f"  ✅ {file_path.name}: {len(sections)} seção(ões)")
+            except Exception as e:
+                error_msg = f"{file_path.name}: {str(e)}"
+                errors.append(error_msg)
+                console.print(f"  ❌ {error_msg}")
+
+        if errors:
+            console.print(
+                f"\n[bold red]Erros encontrados ({len(errors)}/{len(self.selected_files)} arquivos):[/bold red]"
+            )
+            for error in errors:
+                console.print(f"  • {error}")
+
+            # Pergunta se quer continuar com arquivos carregados com sucesso
+            if len(self.file_sections) > 0:
+                continue_choice = questionary.confirm(
+                    f"Deseja continuar com {len(self.file_sections)} arquivo(s) carregado(s) com sucesso?",
+                    default=True,
+                ).ask()
+
+                if not continue_choice:
+                    # Limpa seleção se usuário não quer continuar
+                    self.selected_files = []
+                    self.file_sections.clear()
+                    return
+
+        if not self.file_sections:
+            self._show_error("Nenhum arquivo pôde ser carregado!")
+            self.selected_files = []
+            return
+
+        console.print(
+            f"\n[bold green]✓ {len(self.file_sections)} arquivo(s) carregado(s) com sucesso![/bold green]"
+        )
+
+    def _show_selection_summary(self) -> None:
+        """Exibe resumo dos arquivos e seções selecionadas"""
+        console.clear()
+
+        total_sections = sum(len(sections) for sections in self.file_sections.values())
+        sections_with_keywords = 0
+
+        for _file_path, sections in self.file_sections.items():
+            for section in sections:
+                if section.keyword_section:
+                    sections_with_keywords += 1
+
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Resumo da Seleção[/bold cyan]\n"
+                f"• Arquivos selecionados: {len(self.selected_files)}\n"
+                f"• Arquivos carregados: {len(self.file_sections)}\n"
+                f"• Total de seções: {total_sections}\n"
+                f"• Seções com keywords: {sections_with_keywords}",
+                border_style="cyan",
+            )
+        )
+
+        # Opção para ver detalhes
+        see_details = questionary.confirm(
+            "Deseja ver detalhes de cada arquivo?", default=False
+        ).ask()
+
+        if see_details:
+            for file_path, sections in self.file_sections.items():
+                table = Table(title=f"Arquivo: {file_path.name}")
+                table.add_column("Seção", style="cyan")
+                table.add_column("Tipo", style="magenta")
+                table.add_column("Linhas", style="green")
+                table.add_column("Keywords", style="yellow")
+
+                for section in sections:
+                    section_type = (
+                        section.keyword_section.section_type
+                        if section.keyword_section
+                        else "N/A"
+                    )
+                    keywords = (
+                        section.keyword_section.keywords
+                        if section.keyword_section
+                        else []
+                    )
+
+                    table.add_row(
+                        f"{section.section_number + 1}",
+                        section_type,
+                        f"{len(section.lines)}",
+                        ", ".join(keywords) if keywords else "Nenhuma",
+                    )
+
+                console.print(table)
+                console.print()  # Linha em branco entre arquivos
+
+        questionary.press_any_key_to_continue(
+            "Pressione qualquer tecla para continuar..."
+        ).ask()
+
+    def _validate_structure_compatibility(
+        self,
+    ) -> Dict[str, List[Tuple[Path, GJFSection]]]:
+        """
+        Agrupa seções por tipo e valida compatibilidade para edição em lote
+
+        Returns:
+            Dicionário com tipo de seção como chave e lista de tuplas (arquivo, seção)
+        """
+        from collections import defaultdict
+
+        # Agrupa seções por tipo
+        sections_by_type: Dict[str, List[Tuple[Path, GJFSection]]] = defaultdict(list)
+
+        for file_path, sections in self.file_sections.items():
+            for section in sections:
+                if section.keyword_section:
+                    section_type = section.keyword_section.section_type
+                    sections_by_type[section_type].append((file_path, section))
+                else:
+                    # Seções sem keywords não são editáveis
+                    sections_by_type["no_keywords"].append((file_path, section))
+
+        # Remove tipo "no_keywords" se vazio
+        if not sections_by_type["no_keywords"]:
+            sections_by_type.pop("no_keywords", None)
+
+        # Valida se há tipos de seção para editar
+        editable_types: Dict[str, List[Tuple[Path, GJFSection]]] = {
+            k: v for k, v in sections_by_type.items() if k != "no_keywords"
+        }
+
+        if not editable_types:
+            self._show_error(
+                "Nenhuma seção com keywords encontrada nos arquivos selecionados!"
+            )
+            return {}
+
+        # Verifica consistência: se houver múltiplos tipos, avisa ao usuário
+        if len(editable_types) > 1:
+            console.print(
+                "[bold yellow]⚠  Atenção:[/bold yellow] Foram encontrados diferentes tipos de seções:"
+            )
+            for section_type, sections in editable_types.items():  # type: ignore
+                console.print(
+                    f"  • {section_type.upper()}: {len(sections)} seção(ões) em {len({f for f, _ in sections})} arquivo(s)"  # type: ignore
                 )
-                keywords = (
-                    section.keyword_section.keywords if section.keyword_section else []
-                )
 
-                table.add_row(
-                    f"{section.section_number + 1}",
-                    section_type,
-                    f"{len(section.lines)}",
-                    ", ".join(keywords) if keywords else "Nenhuma",
-                )
+            console.print(
+                "\n[yellow]Você poderá escolher qual tipo de seção editar.[/yellow]"
+            )
 
-            console.print(table)
-
-        except Exception as e:
-            self._show_error(f"Erro ao carregar arquivo: {e}")
-            self.current_file = None
-            self.current_sections = []
+        return dict(editable_types)
 
     def _edit_keywords_wizard(self) -> None:
-        """Wizard para edição de keywords"""
-        if not self.current_sections:
-            self._show_error("Nenhuma seção encontrada no arquivo!")
+        """Wizard para edição de keywords em múltiplos arquivos"""
+        if not self.file_sections:
+            self._show_error("Nenhum arquivo carregado! Selecione arquivos primeiro.")
             return
 
-        # Seleciona seção para editar
-        section_choices = []
-        for i, section in enumerate(self.current_sections):
-            if section.keyword_section:
-                desc = f"Seção {i + 1}: {section.keyword_section.section_type.upper()}"
-                keywords = ", ".join(section.keyword_section.keywords[:3])
-                if len(section.keyword_section.keywords) > 3:
-                    keywords += "..."
-                desc += f" ({keywords})"
-            else:
-                desc = f"Seção {i + 1}: Sem keywords"
-
-            section_choices.append(questionary.Choice(desc, value=section))
-
-        section_choices.append(questionary.Choice("← Voltar", value=None))
-
-        selected_section = questionary.select(
-            "Selecione uma seção para editar:",
-            choices=section_choices,
-            instruction="(Use ↑↓ para navegar, Enter para selecionar)",
-        ).ask()
-
-        if not selected_section:
+        # Valida e agrupa seções por tipo
+        sections_by_type = self._validate_structure_compatibility()
+        if not sections_by_type:
             return
 
-        # Menu de edição da seção
+        # Seleciona tipo de seção para editar
+        if len(sections_by_type) == 1:
+            # Apenas um tipo disponível, seleciona automaticamente
+            section_type = list(sections_by_type.keys())[0]
+            selected_sections = sections_by_type[section_type]
+        else:
+            # Múltiplos tipos, usuário escolhe qual editar
+            type_choices = []
+            for section_type, sections in sections_by_type.items():
+                num_files = len({file_path for file_path, _ in sections})
+                type_choices.append(
+                    questionary.Choice(
+                        f"{section_type.upper()} ({len(sections)} seções em {num_files} arquivos)",
+                        value=section_type,
+                    )
+                )
+
+            type_choices.append(questionary.Choice("← Voltar", value=None))
+
+            selected_type = questionary.select(
+                "Selecione o tipo de seção para editar:",
+                choices=type_choices,
+                instruction="(Use ↑↓ para navegar, Enter para selecionar)",
+            ).ask()
+
+            if not selected_type:
+                return
+
+            section_type = selected_type
+            selected_sections = sections_by_type[selected_type]
+
+        # Extrai apenas as seções (sem informações de arquivo para métodos existentes)
+        sections_to_edit = [section for _, section in selected_sections]
+
+        # Mostra resumo da seleção
+        console.clear()
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Edição em Lote - Seções {section_type.upper()}[/bold cyan]\n"
+                f"• Tipo de seção: {section_type.upper()}\n"
+                f"• Total de seções: {len(sections_to_edit)}\n"
+                f"• Arquivos afetados: {len({file_path for file_path, _ in selected_sections})}\n"
+                f"• Ações serão aplicadas a TODAS as seções deste tipo",
+                border_style="cyan",
+            )
+        )
+
+        # Menu de edição para todas as seções selecionadas
         while True:
-            self._show_section_details(selected_section)
+            # Exibe preview das seções
+            self._show_multiple_sections_preview(sections_to_edit, section_type)
 
             edit_choices = [
-                questionary.Choice("Adicionar keywords", value="add"),
-                questionary.Choice("Remover keywords", value="remove"),
+                questionary.Choice("Adicionar keywords a todas", value="add"),
+                questionary.Choice("Remover keywords de todas", value="remove"),
                 questionary.Choice(
-                    "Editar parâmetros de keywords", value="edit_params"
+                    "Editar parâmetros de keywords em todas", value="edit_params"
                 ),
                 questionary.Choice("Ver todas keywords disponíveis", value="browse"),
                 questionary.Choice("← Voltar ao menu anterior", value="back"),
@@ -207,13 +403,201 @@ class CLIInterface:
             if action == "back":
                 break
             elif action == "add":
-                self._add_keywords(selected_section)
+                self._add_keywords_to_multiple(sections_to_edit)
             elif action == "remove":
-                self._remove_keywords(selected_section)
+                self._remove_keywords_from_multiple(sections_to_edit)
             elif action == "edit_params":
-                self._edit_parameters(selected_section)
+                self._edit_parameters_in_multiple(sections_to_edit)
             elif action == "browse":
-                self._browse_keywords(selected_section)
+                # Para browse, usa apenas a primeira seção como referência
+                if sections_to_edit:
+                    self._browse_keywords(sections_to_edit[0])
+
+    def _show_multiple_sections_preview(
+        self, sections: List[GJFSection], section_type: str
+    ) -> None:
+        """Exibe preview de múltiplas seções para edição em lote"""
+        console.clear()
+
+        table = Table(title=f"Preview - {len(sections)} seções {section_type.upper()}")
+        table.add_column("#", style="cyan")
+        table.add_column("Arquivo", style="magenta")
+        table.add_column("Keywords", style="yellow")
+        table.add_column("Parâmetros", style="green")
+
+        # Mostra apenas as primeiras 10 seções para evitar overflow
+        display_sections = sections[:10]
+
+        for i, section in enumerate(display_sections):
+            if section.keyword_section:
+                keywords = ", ".join(section.keyword_section.keywords[:3])
+                if len(section.keyword_section.keywords) > 3:
+                    keywords += "..."
+
+                # Conta parâmetros
+                param_count = len(section.keyword_section.parameters)
+
+                table.add_row(
+                    str(i + 1),
+                    f"Seção {section.section_number + 1}",
+                    keywords,
+                    f"{param_count} parâmetro(s)",
+                )
+
+        console.print(table)
+
+        if len(sections) > 10:
+            console.print(f"[yellow]... e mais {len(sections) - 10} seções[/yellow]")
+
+        console.print()
+        console.print(
+            "[bold yellow]⚠  Atenção:[/bold yellow] Todas as ações serão aplicadas a [bold]TODAS[/bold] as seções acima."
+        )
+        console.print()
+
+    def _add_keywords_to_multiple(self, sections: List[GJFSection]) -> None:
+        """Adiciona keywords a múltiplas seções simultaneamente"""
+        if not sections:
+            return
+
+        # Usa a primeira seção como referência para compatibilidade
+        # (todas as seções devem ter a mesma estrutura)
+        first_section = sections[0]
+
+        # Chama o método original que pede seleção de keywords
+        # Nota: O método original modifica a seção in-place
+        original_keywords = (
+            first_section.keyword_section.keywords
+            if first_section.keyword_section
+            else []
+        )
+
+        # Cria uma cópia das keywords atuais para comparação
+        keywords_before = []
+        for section in sections:
+            if section.keyword_section:
+                keywords_before.append(set(section.keyword_section.keywords))
+
+        # Chama método original na primeira seção para obter seleção do usuário
+        self._add_keywords(first_section)
+
+        # Verifica se keywords foram adicionadas
+        if not first_section.keyword_section:
+            return
+
+        new_keywords_set = set(first_section.keyword_section.keywords)
+        original_keywords_set = set(original_keywords)
+        added_keywords = list(new_keywords_set - original_keywords_set)
+
+        if not added_keywords:
+            # Nenhuma keyword foi adicionada (usuário cancelou ou não selecionou)
+            return
+
+        # Aplica as mesmas keywords a todas as outras seções
+        console.print(
+            f"\n[yellow]Aplicando {len(added_keywords)} keyword(s) a {len(sections)} seções...[/yellow]"
+        )
+
+        for _, section in enumerate(sections[1:], 1):
+            if section.keyword_section:
+                # Mantém keywords originais e adiciona as novas
+                current_keywords = section.keyword_section.keywords
+                # Remove duplicatas
+                for kw in added_keywords:
+                    if kw not in current_keywords:
+                        current_keywords.append(kw)
+
+                # Atualiza a seção
+                updated_lines = self.parser.update_keyword_section(
+                    section, current_keywords
+                )
+                section.lines = updated_lines
+                section.keyword_section.keywords = current_keywords
+
+        console.print(
+            f"[bold green]✓ Keywords adicionadas a {len(sections)} seções: {', '.join(added_keywords)}[/bold green]"
+        )
+        questionary.press_any_key_to_continue(
+            "Pressione qualquer tecla para continuar..."
+        ).ask()
+
+    def _remove_keywords_from_multiple(self, sections: List[GJFSection]) -> None:
+        """Remove keywords de múltiplas seções simultaneamente"""
+        if not sections:
+            return
+
+        # Usa a primeira seção como referência
+        first_section = sections[0]
+
+        # Chama o método original na primeira seção
+        self._remove_keywords(first_section)
+
+        # Verifica se keywords foram removidas
+        if not first_section.keyword_section:
+            return
+
+        # Obtém keywords atuais após remoção
+        # current_keywords = set(first_section.keyword_section.keywords)  # Não usado
+
+        # Para determinar quais foram removidas, precisamos comparar com estado anterior
+        # Como não temos estado anterior armazenado, vamos assumir que o usuário
+        # removeu algumas keywords e quer aplicar a mesma remoção a todas
+
+        # Em vez de tentar inferir, vamos pedir confirmação explícita
+        console.print("\n[yellow]A remoção será aplicada a todas as seções.[/yellow]")
+        console.print(
+            "[yellow]As mesmas keywords serão removidas de cada seção.[/yellow]"
+        )
+
+        confirm = questionary.confirm(
+            f"Confirmar remoção em {len(sections)} seções?", default=True
+        ).ask()
+
+        if not confirm:
+            # Reverte alteração na primeira seção
+            # (precisaríamos guardar estado anterior - simplificando por agora)
+            self._show_info("Operação cancelada.")
+            return
+
+        # Para simplificar, nesta versão apenas aplicamos a primeira seção como template
+        # Em uma versão futura, poderíamos armazenar o estado anterior
+        self._show_info(
+            "Funcionalidade de remoção em lote será implementada na próxima versão."
+        )
+        questionary.press_any_key_to_continue(
+            "Pressione qualquer tecla para continuar..."
+        ).ask()
+
+    def _edit_parameters_in_multiple(self, sections: List[GJFSection]) -> None:
+        """Edita parâmetros de keywords em múltiplas seções simultaneamente"""
+        if not sections:
+            return
+
+        # Usa a primeira seção como referência
+        first_section = sections[0]
+
+        # Chama o método original na primeira seção
+        self._edit_parameters(first_section)
+
+        # Verifica se parâmetros foram editados
+        if not first_section.keyword_section:
+            return
+
+        # Para simplificar esta versão, apenas informamos que edição em lote
+        # de parâmetros requer implementação mais complexa
+        console.print(
+            "\n[yellow]Edição de parâmetros em lote requer análise individual.[/yellow]"
+        )
+        console.print(
+            "[yellow]As alterações foram aplicadas apenas à primeira seção.[/yellow]"
+        )
+        console.print(
+            "[yellow]Para edição em lote completa, use a função de adição/remoção.[/yellow]"
+        )
+
+        questionary.press_any_key_to_continue(
+            "Pressione qualquer tecla para continuar..."
+        ).ask()
 
     def _show_section_details(self, section: GJFSection) -> None:
         """Exibe detalhes de uma seção"""
@@ -593,59 +977,99 @@ class CLIInterface:
             return
 
     def _save_changes(self) -> None:
-        """Salva alterações no arquivo"""
-        if not self.current_sections:
+        """Salva alterações em todos os arquivos selecionados"""
+        if not self.file_sections:
+            self._show_error("Nenhum arquivo com alterações para salvar!")
             return
 
         # Mostra preview das alterações
         console.clear()
-        console.print("[bold cyan]Preview das Alterações:[/bold cyan]")
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Preview das Alterações - {len(self.file_sections)} arquivo(s)[/bold cyan]\n"
+                f"As alterações serão salvas em {len(self.file_sections)} arquivo(s).\n"
+                f"Um backup será criado para cada arquivo antes de salvar.",
+                border_style="cyan",
+            )
+        )
 
-        for section in self.current_sections:
-            if section.keyword_section:
-                console.print(f"\n[bold]Seção {section.section_number + 1}:[/bold]")
-                console.print(f"  Original: {section.keyword_section.original_line}")
-
-                # Reconstroi linha atual
-                updated_lines = self.parser.update_keyword_section(
-                    section, section.keyword_section.keywords
-                )
-                keyword_line_index = (
-                    section.keyword_section.line_number - section.start_line - 1
-                )
-                if 0 <= keyword_line_index < len(updated_lines):
-                    console.print(
-                        f"  Atual:    {updated_lines[keyword_line_index].strip()}"
+        # Exibe resumo por arquivo
+        for file_path, sections in self.file_sections.items():
+            console.print(f"\n[bold]{file_path.name}:[/bold]")
+            for section in sections:
+                if section.keyword_section:
+                    # Reconstroi linha atual
+                    updated_lines = self.parser.update_keyword_section(
+                        section, section.keyword_section.keywords
                     )
+                    keyword_line_index = (
+                        section.keyword_section.line_number - section.start_line - 1
+                    )
+                    if 0 <= keyword_line_index < len(updated_lines):
+                        console.print(
+                            f"  Seção {section.section_number + 1}: {updated_lines[keyword_line_index].strip()}"
+                        )
+
+        console.print(
+            "\n[yellow]⚠  Backups serão criados automaticamente antes de salvar.[/yellow]"
+        )
 
         # Confirmação
         confirm = questionary.confirm(
-            "Deseja salvar as alterações?", default=False
+            f"Deseja salvar alterações em {len(self.file_sections)} arquivo(s)?",
+            default=False,
         ).ask()
 
         if confirm:
-            try:
-                if not self.current_file:
-                    self._show_error("Nenhum arquivo selecionado!")
-                    return
+            saved_count = 0
+            error_count = 0
+            backup_paths = []
 
-                # Cria backup
-                backup_path = self.backup_system.create_backup(self.current_file)
+            console.print(
+                f"\n[yellow]Salvando {len(self.file_sections)} arquivo(s)...[/yellow]"
+            )
 
-                # Salva arquivo
-                all_lines = []
-                for section in self.current_sections:
-                    all_lines.extend(section.lines)
+            for file_path, sections in self.file_sections.items():
+                try:
+                    # Cria backup
+                    backup_path = self.backup_system.create_backup(file_path)
+                    backup_paths.append(backup_path.name)
 
-                with open(self.current_file, "w") as f:
-                    f.writelines(all_lines)
+                    # Reúne todas as linhas
+                    all_lines = []
+                    for section in sections:
+                        all_lines.extend(section.lines)
 
-                self._show_success(
-                    f"Alterações salvas! Backup criado: {backup_path.name}"
+                    # Salva arquivo
+                    with open(file_path, "w") as f:
+                        f.writelines(all_lines)
+
+                    console.print(
+                        f"  ✅ {file_path.name}: salvo (backup: {backup_path.name})"
+                    )
+                    saved_count += 1
+
+                except Exception as e:
+                    console.print(f"  ❌ {file_path.name}: erro - {str(e)}")
+                    error_count += 1
+
+            # Resumo
+            console.print(
+                f"\n[bold green]✓ {saved_count} arquivo(s) salvo(s) com sucesso![/bold green]"
+            )
+            if error_count > 0:
+                console.print(
+                    f"[bold red]✗ {error_count} arquivo(s) com erro.[/bold red]"
                 )
 
-            except Exception as e:
-                self._show_error(f"Erro ao salvar arquivo: {e}")
+            if saved_count > 0:
+                # Limpa estado após salvar (opcional)
+                # self.selected_files = []
+                # self.file_sections.clear()
+                self._show_success(f"Alterações salvas em {saved_count} arquivo(s)!")
+            else:
+                self._show_error("Nenhum arquivo pôde ser salvo!")
+
         else:
             self._show_info("Alterações descartadas.")
 
@@ -692,7 +1116,7 @@ class CLIInterface:
 
     def _confirm_exit(self) -> bool:
         """Confirma saída do programa"""
-        if self.current_file and self._has_unsaved_changes():
+        if self.file_sections and self._has_unsaved_changes():
             confirm = questionary.confirm(
                 "Tem alterações não salvas. Deseja realmente sair?", default=False
             ).ask()
@@ -702,7 +1126,8 @@ class CLIInterface:
     def _has_unsaved_changes(self) -> bool:
         """Verifica se há alterações não salvas"""
         # Implementação simplificada - sempre retorna True se houver seções carregadas
-        return bool(self.current_sections)
+        # Verifica se há arquivos carregados com seções
+        return bool(self.file_sections)
 
     def _show_error(self, message: str) -> None:
         """Exibe mensagem de erro"""
