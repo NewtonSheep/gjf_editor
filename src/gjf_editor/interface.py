@@ -506,7 +506,83 @@ class CLIInterface:
                     f"[bold green]✓ Keywords selecionadas: {', '.join(selected_keywords)}[/bold green]"
                 )
 
+        # Perguntar sobre funcionalidade oldchk
+        use_oldchk = False
+        if custom_keywords:
+            # Determinar tipo de seção com base nas keywords para preview
+            section_type = self.parser._determine_section_type(custom_keywords)
+        else:
+            # Usar tipo da última seção do primeiro arquivo como referência
+            first_file = list(self.file_sections.keys())[0]
+            first_sections = self.file_sections[first_file]
+            if first_sections and first_sections[-1].keyword_section:
+                section_type = first_sections[-1].keyword_section.section_type
+            else:
+                section_type = "unknown"
+
+        # Mostrar preview do prefixo de checkpoint
+        prefix = self.parser._get_checkpoint_prefix(section_type)
+        console.print(f"\n[yellow]Tipo de seção detectado: {section_type}[/yellow]")
+        console.print(f"[yellow]Prefixo de checkpoint: {prefix}[/yellow]")
+
+        use_oldchk = questionary.confirm(
+            "Deseja usar funcionalidade oldchk (referenciar checkpoint anterior)?",
+            default=False,
+            instruction="(Adicionará %oldchk e %chk, removerá coordenadas)",
+        ).ask()
+
+        # Perguntar sobre título personalizado
+        title_choice = questionary.select(
+            "Como deseja definir o título da nova seção?",
+            choices=[
+                questionary.Choice("Copiar da última seção (padrão)", value="copy"),
+                questionary.Choice("Usar título personalizado", value="custom"),
+                questionary.Choice("Deixar em branco", value="blank"),
+            ],
+            default="copy",
+        ).ask()
+
+        custom_title = None
+        if title_choice == "custom":
+            custom_title = questionary.text(
+                "Digite o título da nova seção:",
+                default="Nova seção",
+            ).ask()
+        elif title_choice == "blank":
+            custom_title = ""
+
+        # Perguntar sobre carga/multiplicidade
+        charge_mult_choice = questionary.select(
+            "Como deseja definir carga/multiplicidade?",
+            choices=[
+                questionary.Choice("Copiar da última seção (padrão)", value="copy"),
+                questionary.Choice("Usar valores personalizados", value="custom"),
+                questionary.Choice("Usar padrão '0 1'", value="default"),
+            ],
+            default="copy",
+        ).ask()
+
+        custom_charge_mult = None
+        if charge_mult_choice == "custom":
+            custom_charge_mult = questionary.text(
+                "Digite carga e multiplicidade (ex: '0 1'):",
+                default="0 1",
+                validate=lambda x: len(x.split()) == 2
+                and x.split()[0].lstrip("-").isdigit()
+                and x.split()[1].isdigit(),
+            ).ask()
+        elif charge_mult_choice == "default":
+            custom_charge_mult = "0 1"
+
         # Confirmar criação
+        console.print("\n[bold cyan]Resumo da nova seção:[/bold cyan]")
+        console.print(f"• Tipo: {section_type}")
+        console.print(f"• Usar oldchk: {'Sim' if use_oldchk else 'Não'}")
+        if custom_title is not None:
+            console.print(f"• Título: '{custom_title if custom_title else '(vazio)'}'")
+        if custom_charge_mult is not None:
+            console.print(f"• Carga/multiplicidade: {custom_charge_mult}")
+
         confirm = questionary.confirm(
             f"Deseja adicionar nova seção Link a {len(self.selected_files)} arquivo(s)?",
             default=True,
@@ -559,6 +635,9 @@ class CLIInterface:
                     link_number=next_link_number,
                     template_section=template_section,
                     keywords=keywords,
+                    use_oldchk=use_oldchk,
+                    custom_title=custom_title,
+                    custom_charge_mult=custom_charge_mult,
                 )
 
                 # Adicionar à lista de seções
@@ -1297,6 +1376,114 @@ class CLIInterface:
         # Implementação simplificada - sempre retorna True se houver seções carregadas
         # Verifica se há arquivos carregados com seções
         return bool(self.file_sections)
+
+    def _select_insertion_position(
+        self, sections: List[GJFSection]
+    ) -> Tuple[int, GJFSection]:
+        """
+        Permite ao usuário selecionar onde inserir a nova seção Link
+
+        Args:
+            sections: Lista de seções do arquivo
+
+        Returns:
+            Tupla (posição_de_inserção, seção_template)
+        """
+        console.print("\n[bold cyan]Seções existentes no arquivo:[/bold cyan]")
+
+        table = Table()
+        table.add_column("#", style="cyan")
+        table.add_column("Tipo", style="magenta")
+        table.add_column("Marcador", style="yellow")
+        table.add_column("Descrição", style="white")
+
+        for i, section in enumerate(sections):
+            section_type = (
+                section.keyword_section.section_type
+                if section.keyword_section
+                else "N/A"
+            )
+
+            # Determinar marcador
+            if i == 0:
+                marker = "(Primeira seção)"
+            elif section.is_link_section:
+                # Extrair número do link
+                link_num = None
+                for line in section.lines:
+                    stripped = line.strip()
+                    if stripped.startswith("--Link") and stripped.endswith("--"):
+                        try:
+                            link_num = int(stripped[6:-2])
+                        except ValueError:
+                            pass
+                        break
+                marker = f"Link{link_num}" if link_num else "Link?"
+            else:
+                marker = "Não-Link"
+
+            description = f"{len(section.lines)} linhas"
+
+            table.add_row(str(i + 1), section_type, marker, description)
+
+        console.print(table)
+
+        # Opções de inserção
+        choices = []
+
+        # Opção para inserir após a primeira seção
+        choices.append(
+            questionary.Choice(
+                "Após a primeira seção (não-Link)",
+                value=0,  # Posição 1 (após índice 0)
+            )
+        )
+
+        # Opções para inserir após cada seção Link existente
+        for i, section in enumerate(sections):
+            if section.is_link_section:
+                # Extrair número do link
+                link_num = None
+                for line in section.lines:
+                    stripped = line.strip()
+                    if stripped.startswith("--Link") and stripped.endswith("--"):
+                        try:
+                            link_num = int(stripped[6:-2])
+                        except ValueError:
+                            pass
+                        break
+                if link_num:
+                    choices.append(
+                        questionary.Choice(
+                            f"Após a seção Link{link_num}",
+                            value=i,  # Posição i+1 (após índice i)
+                        )
+                    )
+
+        # Opção para inserir no final
+        choices.append(
+            questionary.Choice(
+                "No final do arquivo (padrão)",
+                value=len(sections) - 1,  # Última posição (após último índice)
+            )
+        )
+
+        # Perguntar ao usuário
+        selected = questionary.select(
+            "Onde deseja inserir a nova seção Link?",
+            choices=choices,
+            default=len(choices) - 1,  # Última opção (final)
+            instruction="(Use ↑↓ para navegar, Enter para selecionar)",
+        ).ask()
+
+        # selected é o índice da seção após a qual inserir
+        # Posição de inserção = selected + 1
+        insertion_position = selected + 1
+
+        # Seção template é a seção após a qual estamos inserindo
+        template_section = sections[selected]
+
+        return insertion_position, template_section
 
     def _show_error(self, message: str) -> None:
         """Exibe mensagem de erro"""

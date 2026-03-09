@@ -313,6 +313,9 @@ class GJFParser:
         link_number: int,
         template_section: Optional[GJFSection] = None,
         keywords: Optional[List[str]] = None,
+        use_oldchk: bool = False,
+        custom_title: Optional[str] = None,
+        custom_charge_mult: Optional[str] = None,
     ) -> GJFSection:
         """
         Cria uma nova seção Link com base em um template ou configuração padrão
@@ -321,6 +324,9 @@ class GJFParser:
             link_number: Número do link (ex: 1 para --Link1--)
             template_section: Seção para copiar configurações (opcional)
             keywords: Lista de keywords para a nova seção (opcional)
+            use_oldchk: Se True, adiciona linha %oldchk e remove coordenadas
+            custom_title: Título personalizado (sobrescreve template)
+            custom_charge_mult: Carga/multiplicidade personalizada (sobrescreve template)
 
         Returns:
             Nova seção Link
@@ -365,7 +371,7 @@ class GJFParser:
                 if charge_mult_index >= 0:
                     # Título são todas as linhas antes da carga/multiplicidade
                     title_candidates = body_lines[:charge_mult_index]
-                    title_lines = [l for l in title_candidates if l.strip()]
+                    title_lines = [line for line in title_candidates if line.strip()]
                     if title_lines:
                         title_line = title_lines[
                             0
@@ -375,7 +381,7 @@ class GJFParser:
                     coord_lines = body_lines[charge_mult_index + 1 :]
                 else:
                     # Não encontrou carga/multiplicidade, tratar tudo como título
-                    title_lines = [l for l in body_lines if l.strip()]
+                    title_lines = [line for line in body_lines if line.strip()]
                     if title_lines:
                         title_line = title_lines[0]
             else:
@@ -393,6 +399,52 @@ class GJFParser:
             title_line = f"Nova seção - Link {link_number}\n"
             charge_mult_line = "0 1\n"
             coord_lines = []
+
+        # Aplicar oldchk se solicitado
+        if use_oldchk and template_section:
+            old_chk_name = self._extract_checkpoint_name(config_lines)
+            if old_chk_name:
+                # Determinar tipo de seção para prefixo
+                section_type = self._determine_section_type(keywords or [])
+                prefix = self._get_checkpoint_prefix(section_type)
+
+                # Gerar novo nome de checkpoint
+                # Remove extensão .chk se presente
+                if old_chk_name.endswith(".chk"):
+                    base_name = old_chk_name[:-4]
+                else:
+                    base_name = old_chk_name
+
+                new_chk_name = f"{prefix}{base_name}.chk"
+
+                # Substituir linhas de configuração
+                new_config_lines = []
+                for line in config_lines:
+                    stripped = line.strip()
+                    if stripped.startswith("%chk="):
+                        # Substituir por linhas oldchk e chk
+                        new_config_lines.append(f'%oldchk="{old_chk_name}"\n')
+                        new_config_lines.append(f'%chk="{new_chk_name}"\n')
+                    else:
+                        new_config_lines.append(line)
+
+                # Se não encontrou linha %chk=, adicionar ambas
+                if not any(line.strip().startswith("%chk=") for line in config_lines):
+                    new_config_lines.insert(0, f'%oldchk="{old_chk_name}"\n')
+                    new_config_lines.insert(1, f'%chk="{new_chk_name}"\n')
+
+                config_lines = new_config_lines
+
+                # Remover coordenadas quando usar oldchk
+                coord_lines = []
+
+        # Aplicar título personalizado se fornecido
+        if custom_title is not None:
+            title_line = f"{custom_title}\n"
+
+        # Aplicar carga/multiplicidade personalizada se fornecida
+        if custom_charge_mult is not None:
+            charge_mult_line = f"{custom_charge_mult}\n"
 
         # Keywords padrão se não fornecidas
         if not keywords:
@@ -441,7 +493,64 @@ class GJFParser:
                 return "opt"
             if kw.startswith("td="):
                 return "td"
+            if kw == "freq" or kw.startswith("freq="):
+                return "freq"
+            if kw == "pop" or kw.startswith("pop="):
+                return "pop"
+            if kw in [
+                "cis",
+                "mp2",
+                "ccsd",
+                "ccsd(t)",
+                "hf",
+                "b3lyp",
+                "pbe0",
+                "m06-2x",
+                "wb97xd",
+                "cam-b3lyp",
+                "lc-wpbe",
+                "tpssh",
+                "pbe",
+                "pm3",
+                "am1",
+                "pm6",
+                "pm7",
+                "rm1",
+                "mndo",
+                "scrf",
+                "pcm",
+                "smd",
+                "nmr",
+                "polar",
+                "hyperpolar",
+                "volume",
+                "sp",
+                "irc",
+                "scan",
+            ]:
+                return "sp"
         return "unknown"
+
+    def _get_checkpoint_prefix(self, section_type: str) -> str:
+        """Retorna o prefixo para nome de checkpoint baseado no tipo de seção"""
+        prefix_map = {
+            "opt": "opt_",
+            "td": "td_",
+            "freq": "freq_",
+            "pop": "pop_",
+            "sp": "SP_",
+            "unknown": "calc_",
+        }
+        return prefix_map.get(section_type, "calc_")
+
+    def _extract_checkpoint_name(self, config_lines: List[str]) -> Optional[str]:
+        """Extrai o nome do checkpoint de linhas de configuração"""
+        for line in config_lines:
+            stripped = line.strip()
+            if stripped.startswith("%chk="):
+                # Remove %chk= e qualquer newline
+                return stripped[5:].strip()
+        return None
 
     def _extract_parameters_from_keywords(self, keywords: List[str]) -> Dict[str, str]:
         """Extrai parâmetros das keywords"""
@@ -463,6 +572,7 @@ class GJFParser:
         sections: List[GJFSection],
         new_section: GJFSection,
         position: Optional[int] = None,
+        renumber: bool = True,
     ) -> List[GJFSection]:
         """
         Adiciona uma nova seção Link à lista de seções
@@ -471,6 +581,7 @@ class GJFParser:
             sections: Lista atual de seções
             new_section: Nova seção a ser adicionada
             position: Posição de inserção (None = final)
+            renumber: Se True, renumerar links sequencialmente após inserção
 
         Returns:
             Nova lista de seções com números atualizados
@@ -484,5 +595,72 @@ class GJFParser:
         # Atualizar section_number de todas as seções
         for i, section in enumerate(sections):
             section.section_number = i
+
+        # Renumerar links se solicitado
+        if renumber:
+            sections = self.renumber_link_sections(sections)
+
+        return sections
+
+    def _extract_link_number(self, section: GJFSection) -> Optional[int]:
+        """
+        Extrai o número do link de uma seção (se for uma seção Link)
+
+        Args:
+            section: Seção a analisar
+
+        Returns:
+            Número do link ou None se não for uma seção Link
+        """
+        if not section.is_link_section:
+            return None
+
+        for line in section.lines:
+            match = self.link_pattern.match(line.strip())
+            if match:
+                return int(match.group(1))
+        return None
+
+    def _update_link_number(self, section: GJFSection, new_number: int) -> GJFSection:
+        """
+        Atualiza o número do link em uma seção Link
+
+        Args:
+            section: Seção Link a ser atualizada
+            new_number: Novo número do link
+
+        Returns:
+            Seção atualizada (a mesma instância)
+        """
+        if not section.is_link_section:
+            return section
+
+        for i, line in enumerate(section.lines):
+            if self.link_pattern.match(line.strip()):
+                # Substituir marcador
+                section.lines[i] = f"--Link{new_number}--\n"
+                break
+        return section
+
+    def renumber_link_sections(self, sections: List[GJFSection]) -> List[GJFSection]:
+        """
+        Renumera todas as seções Link sequencialmente a partir de 1
+
+        Args:
+            sections: Lista de seções
+
+        Returns:
+            Lista de seções com links renumerados
+        """
+        # Identificar seções Link e extrair números atuais
+        link_sections = []
+        for i, section in enumerate(sections):
+            if section.is_link_section:
+                current_number = self._extract_link_number(section)
+                link_sections.append((i, section, current_number))
+
+        # Renumerar sequencialmente
+        for new_number, (idx, section, _) in enumerate(link_sections, start=1):
+            self._update_link_number(section, new_number)
 
         return sections
