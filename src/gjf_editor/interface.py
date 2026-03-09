@@ -42,6 +42,11 @@ class CLIInterface:
                     self._show_error("Selecione arquivos primeiro!")
                     continue
                 self._edit_keywords_wizard()
+            elif choice == "add_link":
+                if not self.selected_files:
+                    self._show_error("Selecione arquivos primeiro!")
+                    continue
+                self._add_link_section_wizard()
             elif choice == "save_changes":
                 if not self.selected_files:
                     self._show_error("Nenhum arquivo carregado!")
@@ -71,6 +76,13 @@ class CLIInterface:
             questionary.Choice(
                 "Editar keywords",
                 value="edit_keywords",
+                disabled="Nenhum arquivo carregado"
+                if not self.selected_files
+                else None,
+            ),
+            questionary.Choice(
+                "Adicionar nova seção Link",
+                value="add_link",
                 disabled="Nenhum arquivo carregado"
                 if not self.selected_files
                 else None,
@@ -412,6 +424,163 @@ class CLIInterface:
                 # Para browse, usa apenas a primeira seção como referência
                 if sections_to_edit:
                     self._browse_keywords(sections_to_edit[0])
+
+    def _add_link_section_wizard(self) -> None:
+        """Wizard para adicionar nova seção Link aos arquivos selecionados"""
+        if not self.file_sections:
+            self._show_error("Nenhum arquivo carregado! Selecione arquivos primeiro.")
+            return
+
+        console.clear()
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Adicionar Nova Seção Link[/bold cyan]\n"
+                f"• Arquivos selecionados: {len(self.selected_files)}\n"
+                f"• Nova seção será adicionada ao final de cada arquivo\n"
+                f"• Configurações serão copiadas da última seção de cada arquivo",
+                border_style="cyan",
+            )
+        )
+
+        # Perguntar se deseja personalizar keywords
+        customize = questionary.confirm(
+            "Deseja personalizar as keywords da nova seção?",
+            default=False,
+            instruction="(Se não, serão copiadas da última seção de cada arquivo)",
+        ).ask()
+
+        custom_keywords = None
+        if customize:
+            # Selecionar keywords personalizadas
+            # Usar mesma lógica de _add_keywords mas para criar lista
+            categories = self.keyword_manager.get_all_categories()
+            category_choices = [
+                questionary.Choice(name, value=cat_id) for cat_id, name in categories
+            ]
+            category_choices.append(
+                questionary.Choice("← Concluir seleção", value=None)
+            )
+
+            selected_keywords = []
+            while True:
+                selected_category = questionary.select(
+                    "Selecione uma categoria para adicionar keywords:",
+                    choices=category_choices,
+                    instruction="(Use ↑↓ para navegar, Enter para selecionar, Esc para concluir)",
+                ).ask()
+
+                if not selected_category:
+                    break
+
+                available_keywords = self.keyword_manager.get_keywords_by_category(
+                    selected_category
+                )
+
+                keyword_choices = []
+                for kw_info in available_keywords:
+                    keyword_choices.append(
+                        questionary.Choice(
+                            f"{kw_info.name} - {kw_info.description}",
+                            value=kw_info.name,
+                        )
+                    )
+
+                keyword_choices.append(
+                    questionary.Choice("← Voltar à seleção de categoria", value=None)
+                )
+
+                selected = questionary.checkbox(
+                    f"Selecione keywords da categoria '{selected_category}':",
+                    choices=keyword_choices,
+                    instruction="(Espaço para selecionar, Enter para confirmar)",
+                ).ask()
+
+                if selected:
+                    # Remove None da lista se presente
+                    selected = [kw for kw in selected if kw is not None]
+                    selected_keywords.extend(selected)
+
+            if selected_keywords:
+                custom_keywords = selected_keywords
+                console.print(
+                    f"[bold green]✓ Keywords selecionadas: {', '.join(selected_keywords)}[/bold green]"
+                )
+
+        # Confirmar criação
+        confirm = questionary.confirm(
+            f"Deseja adicionar nova seção Link a {len(self.selected_files)} arquivo(s)?",
+            default=True,
+        ).ask()
+
+        if not confirm:
+            self._show_info("Operação cancelada.")
+            return
+
+        # Adicionar nova seção a cada arquivo
+        added_count = 0
+        for file_path in self.selected_files:
+            try:
+                sections = self.file_sections[file_path]
+                if not sections:
+                    continue
+
+                # Determinar próximo número de link
+                last_link_number = 0
+                for section in sections:
+                    if section.is_link_section:
+                        # Extrair número do marcador --LinkX-- das linhas
+                        for line in section.lines:
+                            stripped = line.strip()
+                            if stripped.startswith("--Link") and stripped.endswith(
+                                "--"
+                            ):
+                                try:
+                                    num_str = stripped[6:-2]
+                                    num = int(num_str)
+                                    last_link_number = max(last_link_number, num)
+                                except ValueError:
+                                    pass
+
+                next_link_number = last_link_number + 1
+
+                # Usar última seção como template
+                template_section = sections[-1]
+
+                # Determinar keywords para nova seção
+                if custom_keywords:
+                    keywords = custom_keywords
+                elif template_section.keyword_section:
+                    keywords = template_section.keyword_section.keywords.copy()
+                else:
+                    keywords = ["opt", "freq", "b3lyp/6-31g(d)"]
+
+                # Criar nova seção
+                new_section = self.parser.create_link_section(
+                    link_number=next_link_number,
+                    template_section=template_section,
+                    keywords=keywords,
+                )
+
+                # Adicionar à lista de seções
+                self.parser.add_link_section_to_list(sections, new_section)
+
+                # Atualizar file_sections
+                self.file_sections[file_path] = sections
+
+                console.print(
+                    f"  ✅ {file_path.name}: Seção Link{next_link_number} adicionada"
+                )
+                added_count += 1
+
+            except Exception as e:
+                console.print(f"  ❌ {file_path.name}: erro - {str(e)}")
+
+        if added_count > 0:
+            self._show_success(
+                f"Nova seção Link adicionada a {added_count} arquivo(s)!"
+            )
+        else:
+            self._show_error("Nenhuma seção pôde ser adicionada.")
 
     def _show_multiple_sections_preview(
         self, sections: List[GJFSection], section_type: str

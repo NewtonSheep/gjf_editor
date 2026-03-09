@@ -224,14 +224,6 @@ Edite `data/keywords.json` para adicionar:
 2. **Parsing**: `método/base` tratado como keyword única
 3. **Compatibilidade**: Regras básicas implementadas
 
-## Próximas Melhorias
-
-- [ ] Modo batch com arquivo de configuração YAML
-- [ ] Separação de método e base no parsing
-- [ ] Interface web opcional
-- [ ] Mais regras de compatibilidade
-- [ ] Export/import de configurações
-
 ## Licença
 
 Projeto para uso acadêmico e de pesquisa.

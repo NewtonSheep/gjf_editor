@@ -307,3 +307,182 @@ class GJFParser:
     def find_all_gjf_files(self, directory: Path) -> List[Path]:
         """Encontra todos os arquivos .gjf em um diretório"""
         return list(directory.glob("*.gjf"))
+
+    def create_link_section(
+        self,
+        link_number: int,
+        template_section: Optional[GJFSection] = None,
+        keywords: Optional[List[str]] = None,
+    ) -> GJFSection:
+        """
+        Cria uma nova seção Link com base em um template ou configuração padrão
+
+        Args:
+            link_number: Número do link (ex: 1 para --Link1--)
+            template_section: Seção para copiar configurações (opcional)
+            keywords: Lista de keywords para a nova seção (opcional)
+
+        Returns:
+            Nova seção Link
+        """
+        # Determinar conteúdo baseado no template ou padrões
+        config_lines = []
+        title_line = ""
+        charge_mult_line = ""
+        coord_lines = []
+
+        if template_section and template_section.lines:
+            # Copiar configurações da seção anterior
+            in_body = False
+            body_lines = []
+
+            for line in template_section.lines:
+                stripped = line.strip()
+
+                if stripped.startswith("%"):
+                    # Linhas de configuração
+                    config_lines.append(line)
+                elif stripped.startswith("#"):
+                    # Linha de keywords - pular
+                    in_body = True
+                elif stripped.startswith("--Link"):
+                    # Marcador de link - pular
+                    continue
+                elif in_body and stripped:
+                    # Linhas do corpo (após keywords)
+                    body_lines.append(line)
+
+            # Processar corpo: título, carga/multiplicidade, coordenadas
+            if body_lines:
+                # Procurar linha de carga/multiplicidade (dois inteiros no início)
+                charge_mult_index = -1
+                for i, line in enumerate(body_lines):
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                        charge_mult_index = i
+                        break
+
+                if charge_mult_index >= 0:
+                    # Título são todas as linhas antes da carga/multiplicidade
+                    title_candidates = body_lines[:charge_mult_index]
+                    title_lines = [l for l in title_candidates if l.strip()]
+                    if title_lines:
+                        title_line = title_lines[
+                            0
+                        ]  # Primeira linha não vazia como título
+
+                    charge_mult_line = body_lines[charge_mult_index]
+                    coord_lines = body_lines[charge_mult_index + 1 :]
+                else:
+                    # Não encontrou carga/multiplicidade, tratar tudo como título
+                    title_lines = [l for l in body_lines if l.strip()]
+                    if title_lines:
+                        title_line = title_lines[0]
+            else:
+                # Sem corpo, usar padrões
+                title_line = f"Nova seção - Link {link_number}\n"
+                charge_mult_line = "0 1\n"
+        else:
+            # Configurações padrão
+            config_lines = [
+                "%chk=calculation.chk\n",
+                "%mem=8GB\n",
+                "%nprocshared=4\n",
+                "\n",
+            ]
+            title_line = f"Nova seção - Link {link_number}\n"
+            charge_mult_line = "0 1\n"
+            coord_lines = []
+
+        # Keywords padrão se não fornecidas
+        if not keywords:
+            keywords = ["opt", "freq", "b3lyp/6-31g(d)"]
+
+        # Construir linha de keywords
+        keyword_line = f"#p {' '.join(keywords)}\n"
+
+        # Construir linhas da seção
+        section_lines = []
+        section_lines.append(f"--Link{link_number}--\n")
+        section_lines.extend(config_lines)
+        section_lines.append("\n")
+        section_lines.append(keyword_line)
+        section_lines.append("\n")
+        if title_line:
+            section_lines.append(title_line)
+            section_lines.append("\n")
+        if charge_mult_line:
+            section_lines.append(charge_mult_line)
+        section_lines.extend(coord_lines)
+
+        # Criar objeto KeywordSection
+        keyword_section = KeywordSection(
+            line_number=len(section_lines) - len(coord_lines) - 4,  # Aproximado
+            original_line=keyword_line.strip(),
+            section_type=self._determine_section_type(keywords),
+            keywords=keywords,
+            parameters=self._extract_parameters_from_keywords(keywords),
+        )
+
+        # Criar GJFSection
+        return GJFSection(
+            section_number=link_number,  # Usar link_number como section_number
+            start_line=0,  # Será ajustado quando inserido na lista completa
+            end_line=len(section_lines),
+            keyword_section=keyword_section,
+            lines=section_lines,
+            is_link_section=True,
+        )
+
+    def _determine_section_type(self, keywords: List[str]) -> str:
+        """Determina o tipo de seção com base nas keywords"""
+        for kw in keywords:
+            if kw == "opt":
+                return "opt"
+            if kw.startswith("td="):
+                return "td"
+        return "unknown"
+
+    def _extract_parameters_from_keywords(self, keywords: List[str]) -> Dict[str, str]:
+        """Extrai parâmetros das keywords"""
+        parameters = {}
+        for kw in keywords:
+            if "=" in kw:
+                if "(" in kw and ")" in kw:
+                    # Formato param=(...)
+                    param_name = kw.split("=", 1)[0]
+                    parameters[param_name] = kw
+                else:
+                    # Formato param=value
+                    param_name, param_value = kw.split("=", 1)
+                    parameters[param_name] = param_value
+        return parameters
+
+    def add_link_section_to_list(
+        self,
+        sections: List[GJFSection],
+        new_section: GJFSection,
+        position: Optional[int] = None,
+    ) -> List[GJFSection]:
+        """
+        Adiciona uma nova seção Link à lista de seções
+
+        Args:
+            sections: Lista atual de seções
+            new_section: Nova seção a ser adicionada
+            position: Posição de inserção (None = final)
+
+        Returns:
+            Nova lista de seções com números atualizados
+        """
+        if position is None:
+            position = len(sections)
+
+        # Inserir nova seção
+        sections.insert(position, new_section)
+
+        # Atualizar section_number de todas as seções
+        for i, section in enumerate(sections):
+            section.section_number = i
+
+        return sections
