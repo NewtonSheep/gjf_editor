@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch, call
 import pytest
 from gjf_editor.interface import CLIInterface
-from gjf_editor.parser import GJFSection, KeywordSection
+from gjf_editor.parser import GJFSection, KeywordSection, HeaderFields
 
 
 @pytest.fixture
@@ -34,7 +34,18 @@ def mock_backup_system():
 
 
 @pytest.fixture
-def cli_interface(mock_parser, mock_keyword_manager, mock_backup_system):
+def mock_link_generator():
+    """Mock do link generator para testes"""
+    with patch("gjf_editor.interface.LinkGenerator") as mock_gen_class:
+        mock_gen = Mock()
+        mock_gen_class.return_value = mock_gen
+        yield mock_gen
+
+
+@pytest.fixture
+def cli_interface(
+    mock_parser, mock_keyword_manager, mock_backup_system, mock_link_generator
+):
     """Instância de CLIInterface com parser mockado"""
     return CLIInterface(mock_parser, mock_keyword_manager, mock_backup_system)
 
@@ -43,16 +54,25 @@ def create_mock_section(section_num, section_type, is_link=False):
     """Cria uma seção mockada para testes"""
     keyword_section = KeywordSection(
         line_number=5,
-        original_line="#p opt freq",
+        original_lines=["#p opt freq"],
+        combined_line="opt freq",
         section_type=section_type,
         keywords=["opt", "freq", "b3lyp/6-31g(d)"],
         parameters={},
+    )
+    header = HeaderFields(
+        chk="test.chk",
+        mem="8GB",
+        nprocs="4",
     )
     return GJFSection(
         section_number=section_num,
         start_line=0,
         end_line=10,
+        header=header,
         keyword_section=keyword_section,
+        title_line="Test molecule",
+        charge_multiplicity="0 1",
         lines=["line1", "line2", "#p opt freq"],
         is_link_section=is_link,
     )

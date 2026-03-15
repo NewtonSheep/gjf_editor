@@ -5,11 +5,48 @@ from typing import Dict, List, Optional, Tuple
 
 
 @dataclass
+class HeaderFields:
+    """Campos Link0 de um arquivo Gaussian"""
+
+    chk: Optional[str] = None
+    oldchk: Optional[str] = None
+    mem: Optional[str] = None
+    nprocs: Optional[str] = None
+    rwf: Optional[str] = None
+    save: bool = False
+    extra_lines: Optional[List[str]] = None
+
+    def __post_init__(self) -> None:
+        if self.extra_lines is None:
+            self.extra_lines = []
+
+    def to_lines(self) -> List[str]:
+        """Converte campos para formato de linhas GJF"""
+        lines = []
+        if self.chk:
+            lines.append(f"%chk={self.chk}")
+        if self.oldchk:
+            lines.append(f"%oldchk={self.oldchk}")
+        if self.mem:
+            lines.append(f"%mem={self.mem}")
+        if self.nprocs:
+            lines.append(f"%nprocs={self.nprocs}")
+        if self.rwf:
+            lines.append(f"%rwf={self.rwf}")
+        if self.save:
+            lines.append("%save")
+        if self.extra_lines:
+            lines.extend(self.extra_lines)
+        return lines
+
+
+@dataclass
 class KeywordSection:
     """Representa uma seção de keywords em um arquivo .gjf"""
 
     line_number: int
-    original_line: str
+    original_lines: List[str]  # Todas as linhas de keywords (suporte a quebra)
+    combined_line: str  # Linha única combinada (para parsing)
     section_type: str  # 'opt', 'td', 'unknown'
     keywords: List[str]
     parameters: Dict[str, str]  # Parâmetros como td=(nstates=50,root=1)
@@ -22,7 +59,10 @@ class GJFSection:
     section_number: int
     start_line: int
     end_line: int
+    header: HeaderFields
     keyword_section: Optional[KeywordSection]
+    title_line: Optional[str]
+    charge_multiplicity: Optional[str]
     lines: List[str]
     is_link_section: bool
 
@@ -78,46 +118,144 @@ class GJFParser:
     ) -> GJFSection:
         """Cria um objeto GJFSection a partir do intervalo de linhas"""
         section_lines = lines[start:end]
+
+        header = self._parse_header(section_lines)
         keyword_section = self._find_keyword_section(section_lines, start)
+        title_line = self._find_title_line(section_lines)
+        charge_multiplicity = self._find_charge_multiplicity(section_lines)
 
         return GJFSection(
             section_number=section_num,
             start_line=start,
             end_line=end,
+            header=header,
             keyword_section=keyword_section,
+            title_line=title_line,
+            charge_multiplicity=charge_multiplicity,
             lines=section_lines,
-            is_link_section=(section_num > 0),  # Primeira seção não é Link
+            is_link_section=(section_num > 0),
         )
+
+    def _parse_header(self, lines: List[str]) -> HeaderFields:
+        """Extrai campos Link0 (%chk, %mem, etc) das primeiras linhas"""
+        header = HeaderFields()
+        extra_lines = []
+
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                break
+
+            if not stripped.startswith("%"):
+                break
+
+            if stripped.startswith("%chk="):
+                header.chk = stripped[5:].strip()
+            elif stripped.startswith("%oldchk="):
+                header.oldchk = stripped[8:].strip()
+            elif stripped.startswith("%mem="):
+                header.mem = stripped[5:].strip()
+            elif stripped.startswith("%nprocs="):
+                header.nprocs = stripped[8:].strip()
+            elif stripped.startswith("%nprocshared="):
+                header.nprocs = stripped[13:].strip()
+            elif stripped.startswith("%rwf="):
+                header.rwf = stripped[5:].strip()
+            elif stripped.lower() == "%save" or stripped.lower() == "%nosave":
+                header.save = stripped.lower() == "%save"
+            else:
+                extra_lines.append(stripped)
+
+        header.extra_lines = extra_lines
+        return header
+
+    def _find_title_line(self, lines: List[str]) -> Optional[str]:
+        """Encontra a linha de título (após linha de keywords)"""
+        for line in lines:
+            stripped = line.strip()
+            if (
+                stripped
+                and not stripped.startswith("%")
+                and not stripped.startswith("#")
+            ):
+                if not stripped[0].isdigit() and not stripped.startswith("0 "):
+                    return stripped
+        return None
+
+    def _find_charge_multiplicity(self, lines: List[str]) -> Optional[str]:
+        """Encontra linha de carga e multiplicidade (ex: 0 1)"""
+        for line in lines:
+            stripped = line.strip()
+            if stripped and stripped[0].isdigit():
+                parts = stripped.split()
+                if len(parts) >= 2:
+                    try:
+                        int(parts[0])
+                        int(parts[1])
+                        return stripped
+                    except ValueError:
+                        pass
+        return None
 
     def _find_keyword_section(
         self, lines: List[str], start_offset: int
     ) -> Optional[KeywordSection]:
-        """Encontra a linha de keywords dentro de uma seção"""
+        """Encontra a linha de keywords dentro de uma seção (suporta múltiplas linhas)"""
+        keyword_lines: List[str] = []
+        first_line_number = 0
+
         for i, line in enumerate(lines):
-            match = self.keyword_line_pattern.match(line.strip())
+            stripped = line.strip()
+            match = self.keyword_line_pattern.match(stripped)
             if match:
-                keyword_line = match.group(1)
-                line_number = start_offset + i + 1  # +1 porque linhas começam em 1
+                if not keyword_lines:
+                    first_line_number = start_offset + i + 1
+                keyword_lines.append(stripped)
+            elif keyword_lines and stripped.endswith("\\"):
+                keyword_lines.append(stripped[:-1])
+            elif keyword_lines:
+                break
+            elif (
+                stripped
+                and not stripped.startswith("%")
+                and not stripped.startswith("#")
+            ):
+                break
 
-                # Determina tipo de seção
-                section_type = "unknown"
-                if self.opt_pattern.search(keyword_line):
-                    section_type = "opt"
-                elif self.td_pattern.search(keyword_line):
-                    section_type = "td"
+        if not keyword_lines:
+            return None
 
-                # Parseia keywords e parâmetros
-                keywords, parameters = self._parse_keywords(keyword_line)
+        combined_parts = []
+        for kw_line in keyword_lines:
+            if kw_line.startswith("#p "):
+                combined_parts.append(kw_line[3:])
+            elif kw_line.startswith("#p"):
+                combined_parts.append(kw_line[2:].strip())
+            elif kw_line.startswith("# "):
+                combined_parts.append(kw_line[2:])
+            elif kw_line.startswith("#"):
+                combined_parts.append(kw_line[1:].strip())
+            else:
+                combined_parts.append(kw_line)
 
-                return KeywordSection(
-                    line_number=line_number,
-                    original_line=line.strip(),
-                    section_type=section_type,
-                    keywords=keywords,
-                    parameters=parameters,
-                )
+        combined_line = " ".join(combined_parts).strip()
 
-        return None
+        section_type = "unknown"
+        if self.opt_pattern.search(combined_line):
+            section_type = "opt"
+        if self.td_pattern.search(combined_line):
+            section_type = "td"
+
+        keywords, parameters = self._parse_keywords(combined_line)
+
+        return KeywordSection(
+            line_number=first_line_number,
+            original_lines=keyword_lines,
+            combined_line=combined_line,
+            section_type=section_type,
+            keywords=keywords,
+            parameters=parameters,
+        )
 
     def _parse_keywords(self, keyword_line: str) -> Tuple[List[str], Dict[str, str]]:
         """Parseia uma linha de keywords em lista de keywords e parâmetros"""
@@ -308,359 +446,212 @@ class GJFParser:
         """Encontra todos os arquivos .gjf em um diretório"""
         return list(directory.glob("*.gjf"))
 
-    def create_link_section(
+
+class LinkGenerator:
+    """Gerador de seções Link para cálculos encadeados em Gaussian"""
+
+    WORKFLOWS = {
+        "opt_freq": [
+            ("opt", "OPT"),
+            ("freq", "FREQ"),
+        ],
+        "opt_td": [
+            ("opt", "OPT"),
+            ("td", "TD"),
+        ],
+        "opt_freq_td": [
+            ("opt", "OPT"),
+            ("freq", "FREQ"),
+            ("td", "TD"),
+        ],
+        "opt_freq_nmr": [
+            ("opt", "OPT"),
+            ("freq", "FREQ"),
+            ("nmr", "NMR"),
+        ],
+        "opt_polar": [
+            ("opt", "OPT"),
+            ("polar", "POLAR"),
+        ],
+        "opt_freq_polar": [
+            ("opt", "OPT"),
+            ("freq", "FREQ"),
+            ("polar", "POLAR"),
+        ],
+        "opt_stable": [
+            ("opt", "OPT"),
+            ("stable", "STABLE"),
+        ],
+        "scan_freq": [
+            ("scan", "SCAN"),
+            ("freq", "FREQ"),
+        ],
+    }
+
+    WORKFLOW_DESCRIPTIONS = {
+        "opt_freq": "Otimização + Frequência (termoquímica)",
+        "opt_td": "Otimização + TD-DFT (espectro eletrônico)",
+        "opt_freq_td": "Otimização + Frequência + TD-DFT",
+        "opt_freq_nmr": "Otimização + Frequência + NMR",
+        "opt_polar": "Otimização + Polarizabilidade",
+        "opt_freq_polar": "Otimização + Frequência + Polarizabilidade",
+        "opt_stable": "Otimização + Teste de estabilidade",
+        "scan_freq": "Scan + Frequência",
+    }
+
+    def __init__(self) -> None:
+        self.current_workflow: Optional[List[Tuple[str, str]]] = None
+
+    def get_available_workflows(self) -> List[Tuple[str, str]]:
+        """Retorna lista de workflows disponíveis (id, descrição)"""
+        return [
+            (workflow_id, desc)
+            for workflow_id, desc in self.WORKFLOW_DESCRIPTIONS.items()
+        ]
+
+    def get_workflow_steps(self, workflow_id: str) -> List[Tuple[str, str]]:
+        """Retorna os passos de um workflow específico"""
+        return self.WORKFLOWS.get(workflow_id, [])
+
+    def generate_checkpoint_name(
+        self, base_name: str, step_suffix: str, extension: str = ".chk"
+    ) -> str:
+        """Gera nome de checkpoint com sufixo"""
+        if base_name.endswith(extension):
+            base_name = base_name[: -len(extension)]
+        return f"{base_name}_{step_suffix}{extension}"
+
+    def generate_link_section(
         self,
         link_number: int,
-        template_section: Optional[GJFSection] = None,
-        keywords: Optional[List[str]] = None,
-        use_oldchk: bool = False,
-        custom_title: Optional[str] = None,
-        custom_charge_mult: Optional[str] = None,
-    ) -> GJFSection:
-        """
-        Cria uma nova seção Link com base em um template ou configuração padrão
+        previous_chk: str,
+        next_chk: str,
+        header: HeaderFields,
+        keywords: str,
+        title_line: str,
+        charge_multiplicity: str,
+    ) -> List[str]:
+        """Gera uma seção Link completa"""
+        lines = []
 
-        Args:
-            link_number: Número do link (ex: 1 para --Link1--)
-            template_section: Seção para copiar configurações (opcional)
-            keywords: Lista de keywords para a nova seção (opcional)
-            use_oldchk: Se True, adiciona linha %oldchk e remove coordenadas
-            custom_title: Título personalizado (sobrescreve template)
-            custom_charge_mult: Carga/multiplicidade personalizada (sobrescreve template)
+        lines.append(f"--Link{link_number}--")
+        lines.append(f"%oldchk={previous_chk}")
+        lines.append(f"%chk={next_chk}")
 
-        Returns:
-            Nova seção Link
-        """
-        # Determinar conteúdo baseado no template ou padrões
-        config_lines = []
-        title_line = ""
-        charge_mult_line = ""
-        coord_lines = []
+        if header.mem:
+            lines.append(f"%mem={header.mem}")
+        if header.nprocs:
+            lines.append(f"%nprocs={header.nprocs}")
 
-        if template_section and template_section.lines:
-            # Copiar configurações da seção anterior
-            in_body = False
-            body_lines = []
+        for extra in header.extra_lines:
+            if extra and not extra.startswith("%"):
+                lines.append(extra)
+            elif extra:
+                lines.append(extra)
 
-            for line in template_section.lines:
-                stripped = line.strip()
+        lines.append("")
+        lines.append(f"#p {keywords}")
+        lines.append("")
+        lines.append(title_line)
+        lines.append("")
+        lines.append(charge_multiplicity)
 
-                if stripped.startswith("%"):
-                    # Linhas de configuração
-                    config_lines.append(line)
-                elif stripped.startswith("#"):
-                    # Linha de keywords - pular
-                    in_body = True
-                elif stripped.startswith("--Link"):
-                    # Marcador de link - pular
-                    continue
-                elif in_body and stripped:
-                    # Linhas do corpo (após keywords)
-                    body_lines.append(line)
+        return lines
 
-            # Processar corpo: título, carga/multiplicidade, coordenadas
-            if body_lines:
-                # Procurar linha de carga/multiplicidade (dois inteiros no início)
-                charge_mult_index = -1
-                for i, line in enumerate(body_lines):
-                    parts = line.strip().split()
-                    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                        charge_mult_index = i
-                        break
-
-                if charge_mult_index >= 0:
-                    # Título são todas as linhas antes da carga/multiplicidade
-                    title_candidates = body_lines[:charge_mult_index]
-                    title_lines = [line for line in title_candidates if line.strip()]
-                    if title_lines:
-                        title_line = title_lines[
-                            0
-                        ]  # Primeira linha não vazia como título
-
-                    charge_mult_line = body_lines[charge_mult_index]
-                    coord_lines = body_lines[charge_mult_index + 1 :]
-                else:
-                    # Não encontrou carga/multiplicidade, tratar tudo como título
-                    title_lines = [line for line in body_lines if line.strip()]
-                    if title_lines:
-                        title_line = title_lines[0]
-            else:
-                # Sem corpo, usar padrões
-                title_line = f"Nova seção - Link {link_number}\n"
-                charge_mult_line = "0 1\n"
-        else:
-            # Configurações padrão
-            config_lines = [
-                "%chk=calculation.chk\n",
-                "%mem=8GB\n",
-                "%nprocshared=4\n",
-                "\n",
-            ]
-            title_line = f"Nova seção - Link {link_number}\n"
-            charge_mult_line = "0 1\n"
-            coord_lines = []
-
-        # Aplicar oldchk se solicitado
-        if use_oldchk and template_section:
-            old_chk_name = self._extract_checkpoint_name(config_lines)
-            if old_chk_name:
-                # Determinar tipo de seção para prefixo
-                section_type = self._determine_section_type(keywords or [])
-                prefix = self._get_checkpoint_prefix(section_type)
-
-                # Gerar novo nome de checkpoint
-                # Remove extensão .chk se presente
-                if old_chk_name.endswith(".chk"):
-                    base_name = old_chk_name[:-4]
-                else:
-                    base_name = old_chk_name
-
-                new_chk_name = f"{prefix}{base_name}.chk"
-
-                # Substituir linhas de configuração
-                new_config_lines = []
-                for line in config_lines:
-                    stripped = line.strip()
-                    if stripped.startswith("%chk="):
-                        # Substituir por linhas oldchk e chk
-                        new_config_lines.append(f'%oldchk="{old_chk_name}"\n')
-                        new_config_lines.append(f'%chk="{new_chk_name}"\n')
-                    else:
-                        new_config_lines.append(line)
-
-                # Se não encontrou linha %chk=, adicionar ambas
-                if not any(line.strip().startswith("%chk=") for line in config_lines):
-                    new_config_lines.insert(0, f'%oldchk="{old_chk_name}"\n')
-                    new_config_lines.insert(1, f'%chk="{new_chk_name}"\n')
-
-                config_lines = new_config_lines
-
-                # Remover coordenadas quando usar oldchk
-                coord_lines = []
-
-        # Aplicar título personalizado se fornecido
-        if custom_title is not None:
-            title_line = f"{custom_title}\n"
-
-        # Aplicar carga/multiplicidade personalizada se fornecida
-        if custom_charge_mult is not None:
-            charge_mult_line = f"{custom_charge_mult}\n"
-
-        # Keywords padrão se não fornecidas
-        if not keywords:
-            keywords = ["opt", "freq", "b3lyp/6-31g(d)"]
-
-        # Construir linha de keywords
-        keyword_line = f"#p {' '.join(keywords)}\n"
-
-        # Construir linhas da seção
-        section_lines = []
-        section_lines.append(f"--Link{link_number}--\n")
-        section_lines.extend(config_lines)
-        section_lines.append("\n")
-        section_lines.append(keyword_line)
-        section_lines.append("\n")
-        if title_line:
-            section_lines.append(title_line)
-            section_lines.append("\n")
-        if charge_mult_line:
-            section_lines.append(charge_mult_line)
-        section_lines.extend(coord_lines)
-
-        # Criar objeto KeywordSection
-        keyword_section = KeywordSection(
-            line_number=len(section_lines) - len(coord_lines) - 4,  # Aproximado
-            original_line=keyword_line.strip(),
-            section_type=self._determine_section_type(keywords),
-            keywords=keywords,
-            parameters=self._extract_parameters_from_keywords(keywords),
-        )
-
-        # Criar GJFSection
-        return GJFSection(
-            section_number=link_number,  # Usar link_number como section_number
-            start_line=0,  # Será ajustado quando inserido na lista completa
-            end_line=len(section_lines),
-            keyword_section=keyword_section,
-            lines=section_lines,
-            is_link_section=True,
-        )
-
-    def _determine_section_type(self, keywords: List[str]) -> str:
-        """Determina o tipo de seção com base nas keywords"""
-        for kw in keywords:
-            if kw == "opt":
-                return "opt"
-            if kw.startswith("td="):
-                return "td"
-            if kw == "freq" or kw.startswith("freq="):
-                return "freq"
-            if kw == "pop" or kw.startswith("pop="):
-                return "pop"
-            if kw in [
-                "cis",
-                "mp2",
-                "ccsd",
-                "ccsd(t)",
-                "hf",
-                "b3lyp",
-                "pbe0",
-                "m06-2x",
-                "wb97xd",
-                "cam-b3lyp",
-                "lc-wpbe",
-                "tpssh",
-                "pbe",
-                "pm3",
-                "am1",
-                "pm6",
-                "pm7",
-                "rm1",
-                "mndo",
-                "scrf",
-                "pcm",
-                "smd",
-                "nmr",
-                "polar",
-                "hyperpolar",
-                "volume",
-                "sp",
-                "irc",
-                "scan",
-            ]:
-                return "sp"
-        return "unknown"
-
-    def _get_checkpoint_prefix(self, section_type: str) -> str:
-        """Retorna o prefixo para nome de checkpoint baseado no tipo de seção"""
-        prefix_map = {
-            "opt": "opt_",
-            "td": "td_",
-            "freq": "freq_",
-            "pop": "pop_",
-            "sp": "SP_",
-            "unknown": "calc_",
-        }
-        return prefix_map.get(section_type, "calc_")
-
-    def _extract_checkpoint_name(self, config_lines: List[str]) -> Optional[str]:
-        """Extrai o nome do checkpoint de linhas de configuração"""
-        for line in config_lines:
-            stripped = line.strip()
-            if stripped.startswith("%chk="):
-                # Remove %chk= e qualquer newline
-                return stripped[5:].strip()
-        return None
-
-    def _extract_parameters_from_keywords(self, keywords: List[str]) -> Dict[str, str]:
-        """Extrai parâmetros das keywords"""
-        parameters = {}
-        for kw in keywords:
-            if "=" in kw:
-                if "(" in kw and ")" in kw:
-                    # Formato param=(...)
-                    param_name = kw.split("=", 1)[0]
-                    parameters[param_name] = kw
-                else:
-                    # Formato param=value
-                    param_name, param_value = kw.split("=", 1)
-                    parameters[param_name] = param_value
-        return parameters
-
-    def add_link_section_to_list(
+    def generate_full_workflow(
         self,
-        sections: List[GJFSection],
-        new_section: GJFSection,
-        position: Optional[int] = None,
-        renumber: bool = True,
-    ) -> List[GJFSection]:
-        """
-        Adiciona uma nova seção Link à lista de seções
+        base_name: str,
+        workflow_id: str,
+        header: HeaderFields,
+        molecule_section: List[str],
+        base_keywords: str,
+    ) -> List[List[str]]:
+        """Gera todas as seções para um workflow completo"""
+        workflow = self.get_workflow_steps(workflow_id)
+        if not workflow:
+            return []
 
-        Args:
-            sections: Lista atual de seções
-            new_section: Nova seção a ser adicionada
-            position: Posição de inserção (None = final)
-            renumber: Se True, renumerar links sequencialmente após inserção
+        all_sections = []
 
-        Returns:
-            Nova lista de seções com números atualizados
-        """
-        if position is None:
-            position = len(sections)
+        step_0_keyword = self._build_keywords_for_step(workflow[0][0], base_keywords)
+        chk_0 = self.generate_checkpoint_name(base_name, workflow[0][1])
 
-        # Inserir nova seção
-        sections.insert(position, new_section)
+        section_0 = self._build_section_0(
+            header=header,
+            chk=chk_0,
+            keywords=step_0_keyword,
+            molecule_section=molecule_section,
+        )
+        all_sections.append(section_0)
 
-        # Atualizar section_number de todas as seções
-        for i, section in enumerate(sections):
-            section.section_number = i
+        for i in range(1, len(workflow)):
+            prev_chk = self.generate_checkpoint_name(base_name, workflow[i - 1][1])
+            curr_chk = self.generate_checkpoint_name(base_name, workflow[i][1])
+            step_keyword = self._build_keywords_for_step(
+                workflow[i][0], base_keywords, use_previous_geom=True
+            )
 
-        # Renumerar links se solicitado
-        if renumber:
-            sections = self.renumber_link_sections(sections)
+            section = self.generate_link_section(
+                link_number=i,
+                previous_chk=prev_chk,
+                next_chk=curr_chk,
+                header=header,
+                keywords=step_keyword,
+                title_line=molecule_section[0] if molecule_section else "Molecule",
+                charge_multiplicity=molecule_section[1]
+                if len(molecule_section) > 1
+                else "0 1",
+            )
+            all_sections.append(section)
 
-        return sections
+        return all_sections
 
-    def _extract_link_number(self, section: GJFSection) -> Optional[int]:
-        """
-        Extrai o número do link de uma seção (se for uma seção Link)
+    def _build_section_0(
+        self,
+        header: HeaderFields,
+        chk: str,
+        keywords: str,
+        molecule_section: List[str],
+    ) -> List[str]:
+        """Constrói a primeira seção (sem oldchk)"""
+        lines = []
+        lines.append(f"%chk={chk}")
 
-        Args:
-            section: Seção a analisar
+        if header.mem:
+            lines.append(f"%mem={header.mem}")
+        if header.nprocs:
+            lines.append(f"%nprocs={header.nprocs}")
 
-        Returns:
-            Número do link ou None se não for uma seção Link
-        """
-        if not section.is_link_section:
-            return None
+        for extra in header.extra_lines:
+            if extra:
+                lines.append(extra)
 
-        for line in section.lines:
-            match = self.link_pattern.match(line.strip())
-            if match:
-                return int(match.group(1))
-        return None
+        lines.append("")
+        lines.append(f"#p {keywords}")
+        lines.append("")
 
-    def _update_link_number(self, section: GJFSection, new_number: int) -> GJFSection:
-        """
-        Atualiza o número do link em uma seção Link
+        for line in molecule_section:
+            lines.append(line)
 
-        Args:
-            section: Seção Link a ser atualizada
-            new_number: Novo número do link
+        return lines
 
-        Returns:
-            Seção atualizada (a mesma instância)
-        """
-        if not section.is_link_section:
-            return section
+    def _build_keywords_for_step(
+        self, step_type: str, base_keywords: str, use_previous_geom: bool = False
+    ) -> str:
+        """Constrói keywords específicas para cada passo do workflow"""
+        step_keywords: Dict[str, str] = {
+            "opt": "opt",
+            "freq": "freq",
+            "td": "td=(nstates=50,root=1)",
+            "nmr": "nmr",
+            "polar": "polar",
+            "stable": "stable",
+            "scan": "scan",
+        }
 
-        for i, line in enumerate(section.lines):
-            if self.link_pattern.match(line.strip()):
-                # Substituir marcador
-                section.lines[i] = f"--Link{new_number}--\n"
-                break
-        return section
+        keywords = step_keywords.get(step_type, step_type)
 
-    def renumber_link_sections(self, sections: List[GJFSection]) -> List[GJFSection]:
-        """
-        Renumera todas as seções Link sequencialmente a partir de 1
+        if use_previous_geom:
+            keywords = f"{keywords} guess=read geom=allcheck"
 
-        Args:
-            sections: Lista de seções
-
-        Returns:
-            Lista de seções com links renumerados
-        """
-        # Identificar seções Link e extrair números atuais
-        link_sections = []
-        for i, section in enumerate(sections):
-            if section.is_link_section:
-                current_number = self._extract_link_number(section)
-                link_sections.append((i, section, current_number))
-
-        # Renumerar sequencialmente
-        for new_number, (idx, section, _) in enumerate(link_sections, start=1):
-            self._update_link_number(section, new_number)
-
-        return sections
+        return keywords

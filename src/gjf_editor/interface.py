@@ -8,7 +8,7 @@ from rich.table import Table
 
 from .backup import BackupSystem
 from .keywords import KeywordManager
-from .parser import GJFParser, GJFSection
+from .parser import GJFParser, GJFSection, HeaderFields, LinkGenerator
 
 console = Console()
 
@@ -27,6 +27,7 @@ class CLIInterface:
         self.backup_system = backup_system
         self.selected_files: List[Path] = []
         self.file_sections: Dict[Path, List[GJFSection]] = {}
+        self.link_generator = LinkGenerator()
 
     def run_wizard(self) -> None:
         """Executa o wizard passo-a-passo"""
@@ -37,6 +38,11 @@ class CLIInterface:
 
             if choice == "select_file":
                 self._select_file()
+            elif choice == "generate_link":
+                if not self.selected_files:
+                    self._show_error("Selecione arquivos primeiro!")
+                    continue
+                self._generate_link_wizard()
             elif choice == "edit_keywords":
                 if not self.selected_files:
                     self._show_error("Selecione arquivos primeiro!")
@@ -73,6 +79,13 @@ class CLIInterface:
         """Menu principal"""
         choices = [
             questionary.Choice("Selecionar arquivo .gjf", value="select_file"),
+            questionary.Choice(
+                "Gerar cálculo encadeado (Link)",
+                value="generate_link",
+                disabled="Nenhum arquivo carregado"
+                if not self.selected_files
+                else None,
+            ),
             questionary.Choice(
                 "Editar keywords",
                 value="edit_keywords",
@@ -1505,3 +1518,131 @@ class CLIInterface:
         questionary.press_any_key_to_continue(
             "Pressione qualquer tecla para continuar..."
         ).ask()
+
+    def _generate_link_wizard(self) -> None:
+        """Wizard para gerar cálculos encadeados com Link"""
+        if not self.file_sections:
+            self._show_error("Nenhum arquivo carregado!")
+            return
+
+        console.clear()
+        console.print(
+            Panel.fit(
+                "[bold cyan]Gerar Cálculo Encadeado (Link)[/bold cyan]\n"
+                "Crie workflows com múltiplas etapas (ex: Opt → Freq)",
+                border_style="cyan",
+            )
+        )
+
+        workflows = self.link_generator.get_available_workflows()
+
+        workflow_choices = [
+            questionary.Choice(desc, value=workflow_id)
+            for workflow_id, desc in workflows
+        ]
+        workflow_choices.append(questionary.Choice("← Voltar", value=None))
+
+        selected_workflow = questionary.select(
+            "Selecione o workflow desejado:",
+            choices=workflow_choices,
+        ).ask()
+
+        if not selected_workflow:
+            return
+
+        console.print(
+            f"\n[yellow]Workflow selecionado:[/yellow] {workflows[selected_workflow]}"
+        )
+
+        steps = self.link_generator.get_workflow_steps(selected_workflow)
+        console.print(f"\n[yellow]Etapas do workflow:[/yellow]")
+        for i, (step_type, suffix) in enumerate(steps):
+            console.print(f"  {i + 1}. {step_type.upper()} → {suffix}")
+
+        file_choices = list(self.file_sections.keys())
+        selected_file = questionary.select(
+            "Selecione o arquivo base para o workflow:",
+            choices=[questionary.Choice(f.name, value=f) for f in file_choices],
+        ).ask()
+
+        if not selected_file:
+            return
+
+        sections = self.file_sections[selected_file]
+        if not sections or not sections[0].keyword_section:
+            self._show_error("Arquivo selecionado não tem keywords válidas!")
+            return
+
+        base_section = sections[0]
+        header = base_section.header
+        base_keywords = " ".join(base_section.keyword_section.keywords)
+
+        molecule_lines = []
+        for line in base_section.lines:
+            stripped = line.strip()
+            if (
+                stripped
+                and not stripped.startswith("%")
+                and not stripped.startswith("#")
+            ):
+                if stripped[0].isdigit():
+                    molecule_lines.append(stripped)
+                elif base_section.title_line and stripped == base_section.title_line:
+                    molecule_lines.append(stripped)
+                elif stripped:
+                    if not molecule_lines:
+                        molecule_lines.append(stripped)
+
+        if not molecule_lines:
+            self._show_error("Não foi possível extrair a seção de molécula!")
+            return
+
+        base_name = selected_file.stem
+        for suffix in ["_OPT", "_FREQ", "_TD", "_NMR", "_POLAR", "_STABLE", "_SCAN"]:
+            if base_name.endswith(suffix):
+                base_name = base_name[: -len(suffix)]
+
+        new_filename = questionary.text(
+            "Nome base para o novo arquivo:",
+            default=f"{base_name}_workflow",
+        ).ask()
+
+        if not new_filename:
+            return
+
+        generated_sections = self.link_generator.generate_full_workflow(
+            base_name=new_filename,
+            workflow_id=selected_workflow,
+            header=header,
+            molecule_section=molecule_lines,
+            base_keywords=base_keywords,
+        )
+
+        console.print("\n[bold cyan]Preview do arquivo gerado:[/bold cyan]")
+        console.print("=" * 50)
+
+        all_lines = []
+        for section in generated_sections:
+            for line in section:
+                console.print(line)
+                all_lines.append(line)
+            if section != generated_sections[-1]:
+                console.print()
+
+        console.print("=" * 50)
+
+        confirm = questionary.confirm(
+            "Deseja salvar o arquivo gerado?", default=True
+        ).ask()
+
+        if confirm:
+            output_path = Path.cwd() / f"{new_filename}.gjf"
+
+            self.backup_system.create_backup(output_path)
+
+            with open(output_path, "w") as f:
+                f.write("\n".join(all_lines))
+                if not all_lines[-1].endswith("\n"):
+                    f.write("\n")
+
+            self._show_success(f"Arquivo salvo: {output_path}")

@@ -6,7 +6,7 @@ from pathlib import Path
 from .backup import BackupSystem
 from .interface import CLIInterface
 from .keywords import KeywordManager
-from .parser import GJFParser
+from .parser import GJFParser, LinkGenerator
 
 
 def main() -> None:
